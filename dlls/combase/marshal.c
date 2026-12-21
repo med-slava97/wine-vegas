@@ -30,6 +30,31 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
+/* CALLCHAIN_V1_INSTALLED */
+/* CALLCHAIN_V1: opt-in return-address and allocation-base trace.
+ * VirtualQuery is read-only; no module lookup/loader lock or stack unwinding.
+ * The caller is one immediate return address, NOT a full call stack. */
+static BOOL callchain_enabled(void)
+{
+    char flag[2];
+    return GetEnvironmentVariableA("WINE_CALLCHAIN_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1';
+}
+static void *callchain_base(const void *pc)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(pc, &mbi, sizeof(mbi)) ? mbi.AllocationBase : NULL;
+}
+#define CALLCHAIN_PC __builtin_return_address(0)
+#define CALLCHAIN_BASE callchain_base(CALLCHAIN_PC)
+
+/* REFTRACE_V1_INSTALLED */
+/* Read-only, opt-in diagnostics. */
+static BOOL reftrace_pm_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_PMREF_TRACE",value,sizeof(value)) == 1 && value[0] == '1';
+}
+
 
 HRESULT WINAPI RPC_CreateClientChannel(const OXID *oxid, const IPID *ipid,
                                 const OXID_INFO *oxid_info, const IID *iid,
@@ -616,6 +641,24 @@ static HRESULT get_unmarshaler_from_stream(IStream *stream, IMarshal **marshal, 
     return hr;
 }
 
+/* IID-independent remote marshal-data release. */
+static HRESULT remote_table_release_marshaled_proxy(const STDOBJREF *obj);
+
+static BOOL remote_table_release_candidate(const STDOBJREF *obj)
+{
+    /* Wine OXIDs encode the server's Windows PID in their upper 32 bits.
+     * Do not misclassify a destroyed local apartment as a remote process. */
+    if ((DWORD)(obj->oxid >> 32) == GetCurrentProcessId()) return FALSE;
+
+    /* Proxy_MarshalInterface() records cPublicRefs=0 for TABLESTRONG and
+     * keeps one registration ref on the remote server. The standard
+     * object reference does not carry an explicit TABLESTRONG marker. */
+    if (obj->cPublicRefs || (obj->flags & (SORFP_TABLEWEAK | SORFP_NOLIFETIMEMGMT)))
+        return FALSE;
+
+    return TRUE;
+}
+
 static HRESULT std_release_marshal_data(IStream *stream)
 {
     struct stub_manager *stubmgr;
@@ -638,6 +681,15 @@ static HRESULT std_release_marshal_data(IStream *stream)
 
     if (!(apt = apartment_findfromoxid(obj.std.oxid)))
     {
+        if (remote_table_release_candidate(&obj.std))
+        {
+            hr = remote_table_release_marshaled_proxy(&obj.std);
+            if (FAILED(hr))
+                WARN("REMOTE_TABLE_V2 release failed for remote OXID %s: %#lx\n",
+                     wine_dbgstr_longlong(obj.std.oxid), hr);
+            return hr;
+        }
+
         WARN("Could not map OXID %s to apartment object\n",
             wine_dbgstr_longlong(obj.std.oxid));
         return RPC_E_INVALID_OBJREF;
@@ -973,14 +1025,32 @@ static HRESULT WINAPI ClientIdentity_QueryInterface(IMultiQI * iface, REFIID rii
 static ULONG WINAPI ClientIdentity_AddRef(IMultiQI *iface)
 {
     struct proxy_manager *This = impl_from_IMultiQI(iface);
+    ULONG refs;
+
     TRACE("%p - before %ld\n", iface, This->refs);
-    return InterlockedIncrement(&This->refs);
+    refs = InterlockedIncrement(&This->refs);
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=addref pid=%lu tid=%lu pm=%p mutex=%p refs=%lu\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remoting_mutex, refs);
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=pm_addref pid=%lu tid=%lu pm=%p refs=%lu caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, refs, CALLCHAIN_PC, CALLCHAIN_BASE);
+    return refs;
 }
 
 static ULONG WINAPI ClientIdentity_Release(IMultiQI *iface)
 {
     struct proxy_manager *This = impl_from_IMultiQI(iface);
+    BOOL trace_refs = reftrace_pm_enabled();
+    HANDLE mutex = trace_refs ? This->remoting_mutex : NULL;
     ULONG refs = InterlockedDecrement(&This->refs);
+
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=pm_release pid=%lu tid=%lu pm=%p refs=%lu caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, refs, CALLCHAIN_PC, CALLCHAIN_BASE);
+    if (trace_refs)
+        WARN("PMREF_TRACE event=release pid=%lu tid=%lu pm=%p mutex=%p refs=%lu\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, mutex, refs);
     TRACE("%p - after %ld\n", iface, refs);
     if (!refs)
         proxy_manager_destroy(This);
@@ -1159,6 +1229,10 @@ static HRESULT WINAPI Proxy_MarshalInterface(
         STDOBJREF stdobjref = ifproxy->stdobjref;
 
         stdobjref.cPublicRefs = 0;
+        /* The new registration uses the requested flags, not the flags of
+         * the proxy's original marshal data. */
+        stdobjref.flags &= ~SORFP_TABLEWEAK;
+        if (mshlflags == MSHLFLAGS_TABLEWEAK) stdobjref.flags |= SORFP_TABLEWEAK;
 
         if ((mshlflags != MSHLFLAGS_TABLEWEAK) &&
             (mshlflags != MSHLFLAGS_TABLESTRONG))
@@ -1345,9 +1419,19 @@ static ULONG WINAPI ProxyCliSec_AddRef(IClientSecurity *iface)
     return IMultiQI_AddRef(&This->IMultiQI_iface);
 }
 
+/* GIT_BRIDGE_V1_PATCH: diagnostics only; no COM or refcount calls. */
+static BOOL git_bridge_trace(void)
+{
+    char x[2];
+    return GetEnvironmentVariableA("WINE_GIT_BRIDGE_TRACE", x, sizeof(x)) == 1 && x[0] == '1';
+}
+
 static ULONG WINAPI ProxyCliSec_Release(IClientSecurity *iface)
 {
     struct proxy_manager *This = impl_from_IClientSecurity( iface );
+    if (git_bridge_trace())
+        WARN("GIT_BRIDGE_V1 event=security_release pid=%lu tid=%lu security=%p pm=%p mutex=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), iface, This, This->remoting_mutex);
     return IMultiQI_Release(&This->IMultiQI_iface);
 }
 
@@ -1457,6 +1541,11 @@ static HRESULT ifproxy_release_public_refs(struct ifproxy * This)
     HRESULT hr = S_OK;
     LONG public_refs;
 
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=ifproxy_public_release pid=%lu tid=%lu ifp=%p pm=%p chan=%p proxy=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->chan, This->proxy,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
     if (WAIT_OBJECT_0 != WaitForSingleObject(This->parent->remoting_mutex, INFINITE))
     {
         ERR("Wait failed for ifproxy %p\n", This);
@@ -1498,16 +1587,42 @@ static HRESULT ifproxy_release_public_refs(struct ifproxy * This)
 /* should be called inside This->parent->cs critical section */
 static void ifproxy_disconnect(struct ifproxy * This)
 {
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=ifproxy_disconnect pid=%lu tid=%lu ifp=%p pm=%p chan=%p proxy=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->chan, This->proxy,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=remote_refs_before pid=%lu tid=%lu ifproxy=%p pm=%p chan=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->chan);
     ifproxy_release_public_refs(This);
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=remote_refs_after pid=%lu tid=%lu ifproxy=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This);
     if (This->proxy) IRpcProxyBuffer_Disconnect(This->proxy);
 
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=channel_release_before pid=%lu tid=%lu ifproxy=%p channel=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->chan);
     IRpcChannelBuffer_Release(This->chan);
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=channel_release_after pid=%lu tid=%lu ifproxy=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This);
     This->chan = NULL;
 }
 
 /* should be called in This->parent->cs critical section if it is an entry in parent's list */
 static void ifproxy_destroy(struct ifproxy * This)
 {
+    if (git_bridge_trace())
+        WARN("GIT_BRIDGE_V1 event=ifproxy_destroy pid=%lu tid=%lu ifproxy=%p pm=%p chan=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->chan);
+
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=ifproxy_destroy pid=%lu tid=%lu ifp=%p pm=%p chan=%p proxy=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->chan, This->proxy,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
     TRACE("%p\n", This);
 
     /* release public references to this object so that the stub can know
@@ -1604,6 +1719,14 @@ static HRESULT proxy_manager_construct(
     TRACE("%p created for OXID %s, OID %s\n", This,
         wine_dbgstr_longlong(oxid), wine_dbgstr_longlong(oid));
 
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=create pid=%lu tid=%lu pm=%p apt=%p mutex=%p refs=%ld oxid=%08lx%08lx oid=%08lx%08lx\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->remoting_mutex,
+             This->refs, (DWORD)(This->oxid >> 32), (DWORD)This->oxid,
+             (DWORD)(This->oid >> 32), (DWORD)This->oid);
+    if (git_bridge_trace())
+        WARN("GIT_BRIDGE_V1 event=pm_create pid=%lu tid=%lu pm=%p mutex=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remoting_mutex);
     *proxy_manager = This;
     return S_OK;
 }
@@ -1761,6 +1884,10 @@ static HRESULT proxy_manager_create_ifproxy(
         list_add_tail(&This->interfaces, &ifproxy->entry);
         LeaveCriticalSection(&This->cs);
 
+        if (git_bridge_trace())
+            WARN("GIT_BRIDGE_V1 event=ifproxy_create pid=%lu tid=%lu raw=%p ifproxy=%p pm=%p security=%p chan=%p mutex=%p\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), ifproxy->iface, ifproxy,
+                 This, &This->IClientSecurity_iface, ifproxy->chan, This->remoting_mutex);
         *iif_out = ifproxy;
         TRACE("ifproxy %p created for IPID %s, interface %s with %lu public refs\n",
               ifproxy, debugstr_guid(&stdobjref->ipid), debugstr_guid(riid), stdobjref->cPublicRefs);
@@ -1795,10 +1922,26 @@ static void proxy_manager_disconnect(struct proxy_manager * This)
 {
     struct ifproxy *ifproxy;
 
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=pm_disconnect pid=%lu tid=%lu pm=%p refs=%ld caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->refs, CALLCHAIN_PC, CALLCHAIN_BASE);
+
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=disconnect pid=%lu tid=%lu pm=%p apt=%p mutex=%p refs=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->remoting_mutex, This->refs);
+
     TRACE("oxid = %s, oid = %s\n", wine_dbgstr_longlong(This->oxid),
         wine_dbgstr_longlong(This->oid));
 
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=pm_prelock pid=%lu tid=%lu pm=%p parent=%p refs=%ld remunk=%p flags=%#lx\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent,
+             ReadNoFence(&This->refs), This->remunk, This->sorflags);
     EnterCriticalSection(&This->cs);
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=pm_locked pid=%lu tid=%lu pm=%p remunk=%p refs=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remunk,
+             ReadNoFence(&This->refs));
 
     /* SORFP_NOLIFTIMEMGMT proxies (for IRemUnknown) shouldn't be
      * disconnected - it won't do anything anyway, except cause
@@ -1808,13 +1951,33 @@ static void proxy_manager_disconnect(struct proxy_manager * This)
     {
         LIST_FOR_EACH_ENTRY(ifproxy, &This->interfaces, struct ifproxy, entry)
         {
+            if (git_bridge_trace())
+                WARN("APT_WINDOW_V1 event=ifproxy_before pid=%lu tid=%lu pm=%p ifproxy=%p chan=%p\n",
+                     GetCurrentProcessId(), GetCurrentThreadId(), This, ifproxy, ifproxy->chan);
             ifproxy_disconnect(ifproxy);
+            if (git_bridge_trace())
+                WARN("APT_WINDOW_V1 event=ifproxy_after pid=%lu tid=%lu pm=%p ifproxy=%p\n",
+                     GetCurrentProcessId(), GetCurrentThreadId(), This, ifproxy);
         }
     }
 
     /* apartment is being destroyed so don't keep a pointer around to it */
+    if (git_bridge_trace())
+        WARN("REMUNK_LINK_V1 event=pm_disconnect pid=%lu tid=%lu primary_pm=%p child_raw=%p refs=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remunk, ReadNoFence(&This->refs));
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=parent_pre_null pid=%lu tid=%lu pm=%p parent=%p refs=%ld remunk=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent,
+             ReadNoFence(&This->refs), This->remunk);
     This->parent = NULL;
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=parent_null pid=%lu tid=%lu pm=%p refs=%ld remunk=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This,
+             ReadNoFence(&This->refs), This->remunk);
 
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=pm_unlocking pid=%lu tid=%lu pm=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This);
     LeaveCriticalSection(&This->cs);
 }
 
@@ -1843,6 +2006,9 @@ static HRESULT proxy_manager_get_remunknown(struct proxy_manager * This, IRemUnk
         /* already created - return existing object */
         *remunk = This->remunk;
         IRemUnknown_AddRef(*remunk);
+        if (git_bridge_trace())
+            WARN("REMUNK_LINK_V1 event=cache_hit pid=%lu tid=%lu primary_pm=%p child_raw=%p\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), This, *remunk);
     }
     else if (!This->parent)
     {
@@ -1863,14 +2029,25 @@ static HRESULT proxy_manager_get_remunknown(struct proxy_manager * This, IRemUnk
         stdobjref.oid = (OID)-1;
         stdobjref.ipid = This->oxid_info.ipidRemUnknown;
 
+        /* REMUNK_LINK_V1_PATCH: trace the existing unmarshalling path only. */
+        if (git_bridge_trace())
+            WARN("REMUNK_LINK_V1 event=unmarshal_begin pid=%lu tid=%lu primary_pm=%p cached=%p original_apt=%u service_oid=ffffffffffffffff\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), This, This->remunk, called_in_original_apt);
         /* do the unmarshal */
         hr = unmarshal_object(&stdobjref, apt, This->dest_context,
                               This->dest_context_data, &IID_IRundown,
                               &This->oxid_info, (void**)remunk);
+        if (git_bridge_trace())
+            WARN("REMUNK_LINK_V1 event=unmarshal_result pid=%lu tid=%lu primary_pm=%p child_raw=%p hr=%#lx original_apt=%u\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), This,
+                 hr == S_OK ? *remunk : NULL, hr, called_in_original_apt);
         if (hr == S_OK && called_in_original_apt)
         {
             This->remunk = *remunk;
             IRemUnknown_AddRef(This->remunk);
+            if (git_bridge_trace())
+                WARN("REMUNK_LINK_V1 event=cache_store pid=%lu tid=%lu primary_pm=%p child_raw=%p\n",
+                     GetCurrentProcessId(), GetCurrentThreadId(), This, This->remunk);
         }
     }
     LeaveCriticalSection(&This->cs);
@@ -1904,6 +2081,12 @@ static LONG proxy_manager_addref_if_alive(struct proxy_manager * This)
         new_refs = refs + 1;
     } while ((refs = InterlockedCompareExchange(&This->refs, new_refs, old_refs)) != old_refs);
 
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=cas_addref pid=%lu tid=%lu pm=%p mutex=%p refs=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remoting_mutex, new_refs);
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=pm_cas_addref pid=%lu tid=%lu pm=%p refs=%ld caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, new_refs, CALLCHAIN_PC, CALLCHAIN_BASE);
     return new_refs;
 }
 
@@ -1913,7 +2096,11 @@ static LONG proxy_manager_addref_if_alive(struct proxy_manager * This)
  * it could add a proxy to IRemUnknown into the apartment. */
 static void proxy_manager_destroy(struct proxy_manager * This)
 {
-    struct list * cursor;
+    struct list *cursor;
+
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=destroy pid=%lu tid=%lu pm=%p apt=%p mutex=%p refs=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->parent, This->remoting_mutex, This->refs);
 
     TRACE("oxid = %s, oid = %s\n", wine_dbgstr_longlong(This->oxid),
         wine_dbgstr_longlong(This->oid));
@@ -1942,12 +2129,24 @@ static void proxy_manager_destroy(struct proxy_manager * This)
         ifproxy_destroy(ifproxy);
     }
 
-    if (This->remunk) IRemUnknown_Release(This->remunk);
+    if (This->remunk)
+    {
+        if (git_bridge_trace())
+            WARN("REMUNK_LINK_V1 event=cache_release pid=%lu tid=%lu primary_pm=%p child_raw=%p\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), This, This->remunk);
+        IRemUnknown_Release(This->remunk);
+    }
     CoTaskMemFree(This->oxid_info.psa);
 
     This->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&This->cs);
 
+    if (reftrace_pm_enabled())
+        WARN("PMREF_TRACE event=mutex_close pid=%lu tid=%lu pm=%p mutex=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remoting_mutex);
+    if (git_bridge_trace())
+        WARN("GIT_BRIDGE_V1 event=pm_mutex_close pid=%lu tid=%lu pm=%p mutex=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->remoting_mutex);
     CloseHandle(This->remoting_mutex);
 
     free(This);
@@ -1985,12 +2184,67 @@ HRESULT apartment_disconnectproxies(struct apartment *apt)
 {
     struct proxy_manager *proxy;
 
+    /* APT_WINDOW_V1_PATCH: trace only; original loop unchanged. */
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=disconnect_begin pid=%lu tid=%lu apt=%p apt_tid=%lu refs=%ld destroying=%u\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+             ReadNoFence(&apt->refs), apt->being_destroyed);
     LIST_FOR_EACH_ENTRY(proxy, &apt->proxies, struct proxy_manager, entry)
     {
+        if (reftrace_pm_enabled())
+            WARN("PMREF_TRACE event=apartment_disconnect pid=%lu tid=%lu pm=%p apt=%p mutex=%p refs=%ld\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), proxy, apt, proxy->remoting_mutex, proxy->refs);
+        if (git_bridge_trace())
+            WARN("APT_WINDOW_V1 event=pm_loop_before pid=%lu tid=%lu apt=%p pm=%p refs=%ld remunk=%p mutex=%p\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, proxy,
+                 ReadNoFence(&proxy->refs), proxy->remunk, proxy->remoting_mutex);
         proxy_manager_disconnect(proxy);
+        if (git_bridge_trace())
+            WARN("APT_WINDOW_V1 event=pm_loop_after pid=%lu tid=%lu apt=%p pm=%p\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, proxy);
     }
 
+    if (git_bridge_trace())
+        WARN("APT_WINDOW_V1 event=disconnect_end pid=%lu tid=%lu apt=%p apt_tid=%lu\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid);
     return S_OK;
+}
+
+/* Release the remote TABLESTRONG registration via IRemUnknown, without
+ * releasing any raw proxies from another apartment. */
+static HRESULT remote_table_release_marshaled_proxy(const STDOBJREF *obj)
+{
+    struct proxy_manager *manager = NULL;
+    struct apartment *apt;
+    IRemUnknown *remunk = NULL;
+    REMINTERFACEREF rif;
+    HRESULT hr = S_OK;
+
+    if (!(apt = apartment_get_current_or_mta())) return CO_E_NOTINITIALIZED;
+
+    if (!find_proxy_manager(apt, obj->oxid, obj->oid, &manager))
+        hr = proxy_manager_construct(apt, obj->flags, obj->oxid, obj->oid,
+                                     NULL, &manager);
+
+    if (SUCCEEDED(hr))
+    {
+        proxy_manager_set_context(manager, MSHCTX_LOCAL, NULL);
+        hr = proxy_manager_get_remunknown(manager, &remunk);
+        if (hr == S_OK)
+        {
+            rif.ipid = obj->ipid;
+            rif.cPublicRefs = 1;
+            rif.cPrivateRefs = 0;
+            hr = IRemUnknown_RemRelease(remunk, 1, &rif);
+            IRemUnknown_Release(remunk);
+        }
+        IMultiQI_Release(&manager->IMultiQI_iface);
+    }
+
+    apartment_release(apt);
+    TRACE("REMOTE_TABLE_V2 RemRelease oxid %s ipid %s hr %#lx\n",
+          wine_dbgstr_longlong(obj->oxid), debugstr_guid(&obj->ipid), hr);
+    return hr;
 }
 
 /********************** StdMarshal implementation ****************************/
@@ -2141,7 +2395,14 @@ HRESULT unmarshal_object(const STDOBJREF *stdobjref, struct apartment *apt, MSHC
         }
 
         if (hr == S_OK)
+        {
             *object = ifproxy->iface;
+            if (git_bridge_trace())
+                WARN("GIT_BRIDGE_V1 event=ifproxy_return pid=%lu tid=%lu raw=%p ifproxy=%p pm=%p security=%p chan=%p mutex=%p\n",
+                     GetCurrentProcessId(), GetCurrentThreadId(), ifproxy->iface, ifproxy,
+                     proxy_manager, &proxy_manager->IClientSecurity_iface,
+                     ifproxy->chan, proxy_manager->remoting_mutex);
+        }
     }
 
     /* release our reference to the proxy manager - the client/apartment

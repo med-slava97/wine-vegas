@@ -38,6 +38,22 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
 
+/* HANDLE_PAIR v4: diagnostics only; no COM/RPC lifetime changes. */
+static BOOL handle_pair_com_diag_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_COM_RPC_HANDLE_PAIR_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* Read-only COM apartment diagnostic, opt-in; does not change COM lifetime. */
+static BOOL combase_apartment_lifetime_diag_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_COM_APT_LIFETIME_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
+
 enum comclass_threadingmodel
 {
     ThreadingModel_Apartment = 1,
@@ -395,6 +411,11 @@ static struct apartment *apartment_construct(DWORD model)
     TRACE("Created apartment on OXID %s\n", wine_dbgstr_longlong(apt->oxid));
 
     list_add_head(&apts, &apt->entry);
+    if (combase_apartment_lifetime_diag_enabled())
+        WARN("APT_LIFE event=construct pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld model=%lu\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+             (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs,
+             apt->multi_threaded, apt->remoting_started, model);
 
     return apt;
 }
@@ -441,6 +462,41 @@ void apartment_freeunusedlibraries(struct apartment *apt, DWORD delay)
     LeaveCriticalSection(&apt->cs);
 }
 
+/* Retire the RPC endpoint owned by this apartment, when supported by rpcrt4. */
+static void ole_endpoint_v5_retire(struct apartment *apt)
+{
+    typedef RPC_STATUS (WINAPI *retire_fn)(const WCHAR *);
+    HMODULE module;
+    retire_fn retire;
+    WCHAR endpoint[40];
+    RPC_STATUS status;
+
+    if (!apt->remoting_started) return;
+
+    module = GetModuleHandleW(L"rpcrt4.dll");
+    retire = module ? (retire_fn)GetProcAddress(module, "WineOleUnregisterEndpoint") : NULL;
+    if (!retire)
+    {
+        WARN("OLE_ENDPOINT_V5 event=api_missing pid=%lu tid=%lu oxid=%08lx%08lx\n",
+             GetCurrentProcessId(), GetCurrentThreadId(),
+             (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid);
+        return;
+    }
+
+    wsprintfW(endpoint, L"\\pipe\\OLE_%016I64x", apt->oxid);
+    status = retire(endpoint);
+    TRACE("OLE_ENDPOINT_V5 event=retire_return pid=%lu tid=%lu oxid=%08lx%08lx status=%lu\n",
+          GetCurrentProcessId(), GetCurrentThreadId(),
+          (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, status);
+}
+
+/* APT_WINDOW_V1_PATCH: log-only teardown window inspection; NO COM calls. */
+static BOOL apt_window_trace(void)
+{
+    char x[2];
+    return GetEnvironmentVariableA("WINE_GIT_APT_WINDOW_TRACE", x, sizeof(x)) == 1 && x[0] == '1';
+}
+
 void apartment_release(struct apartment *apt)
 {
     DWORD refcount;
@@ -448,6 +504,11 @@ void apartment_release(struct apartment *apt)
     EnterCriticalSection(&apt_cs);
 
     refcount = InterlockedDecrement(&apt->refs);
+    if (combase_apartment_lifetime_diag_enabled())
+        WARN("APT_LIFE event=release pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%lu multi=%u remoting=%ld destroying=%u\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+             (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, refcount,
+             apt->multi_threaded, apt->remoting_started, apt->being_destroyed);
     TRACE("%s: after = %ld\n", wine_dbgstr_longlong(apt->oxid), refcount);
 
     if (apt->being_destroyed)
@@ -459,18 +520,40 @@ void apartment_release(struct apartment *apt)
     /* destruction stuff that needs to happen under global */
     if (!refcount)
     {
+        if (apt_window_trace())
+            WARN("APT_PRETEARDOWN_V1 event=before_mark pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld destroying=%u multi=%u remoting=%ld apt_cs=1\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, (LONG)refcount,
+                 apt->being_destroyed, apt->multi_threaded, (LONG)apt->remoting_started);
         apt->being_destroyed = TRUE;
+        if (apt_window_trace())
+            WARN("APT_PRETEARDOWN_V1 event=after_mark pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld destroying=%u multi=%u remoting=%ld apt_cs=1\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, (LONG)refcount,
+                 apt->being_destroyed, apt->multi_threaded, (LONG)apt->remoting_started);
+
         if (apt == mta) mta = NULL;
         else if (apt == main_sta) main_sta = NULL;
         list_remove(&apt->entry);
     }
 
     LeaveCriticalSection(&apt_cs);
+    if (apt_window_trace())
+        WARN("APT_PRETEARDOWN_V1 event=after_unlock pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld destroying=%u multi=%u remoting=%ld apt_cs=0\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+             (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, (LONG)refcount,
+             apt->being_destroyed, apt->multi_threaded, (LONG)apt->remoting_started);
+
 
     if (!refcount)
     {
         struct list *cursor, *cursor2;
 
+        if (combase_apartment_lifetime_diag_enabled())
+            WARN("APT_LIFE event=destroy_begin pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs,
+                 apt->multi_threaded, apt->remoting_started);
         TRACE("destroying apartment %p, oxid %s\n", apt, wine_dbgstr_longlong(apt->oxid));
 
         if (apt->local_server)
@@ -495,7 +578,15 @@ void apartment_release(struct apartment *apt)
         /* no locking is needed for this apartment, because no other thread
          * can access it at this point */
 
+        if (apt_window_trace())
+            WARN("APT_WINDOW_V1 event=before_disconnect pid=%lu tid=%lu apt=%p apt_tid=%lu refs=%ld destroying=%u multi=%u\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 ReadNoFence(&apt->refs), apt->being_destroyed, apt->multi_threaded);
         apartment_disconnectproxies(apt);
+        if (apt_window_trace())
+            WARN("APT_WINDOW_V1 event=after_disconnect pid=%lu tid=%lu apt=%p apt_tid=%lu refs=%ld destroying=%u multi=%u\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 ReadNoFence(&apt->refs), apt->being_destroyed, apt->multi_threaded);
 
         if (apt->win) DestroyWindow(apt->win);
         if (apt->host_apt_tid) PostThreadMessageW(apt->host_apt_tid, WM_QUIT, 0, 0);
@@ -535,6 +626,16 @@ void apartment_release(struct apartment *apt)
         apt->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection(&apt->cs);
 
+        if (combase_apartment_lifetime_diag_enabled())
+            WARN("APT_LIFE event=destroy_end pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs,
+                 apt->multi_threaded, apt->remoting_started);
+        if (handle_pair_com_diag_enabled())
+            WARN("APT_PAIR event=destroy pid=%lu tid=%lu apt=%p oxid=%08lx%08lx refs=%ld remoting=%ld\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs, apt->remoting_started);
+        ole_endpoint_v5_retire(apt);
         free(apt);
     }
 }
@@ -1156,6 +1257,12 @@ void leave_apartment(struct tlsdata *data)
     {
         if (data->ole_inits)
             WARN( "Uninitializing apartment while Ole is still initialized\n" );
+        if (combase_apartment_lifetime_diag_enabled())
+            WARN("APT_LIFE event=leave pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld inits=%lu\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), data->apt, data->apt->tid,
+                 (DWORD)(data->apt->oxid >> 32), (DWORD)data->apt->oxid,
+                 data->apt->refs, data->apt->multi_threaded,
+                 data->apt->remoting_started, data->inits);
         apartment_release(data->apt);
         if (data->implicit_mta_cookie)
         {

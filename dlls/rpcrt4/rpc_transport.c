@@ -53,6 +53,46 @@
 #define DEFAULT_NCACN_HTTP_TIMEOUT (60 * 1000)
 
 WINE_DEFAULT_DEBUG_CHANNEL(rpc);
+/* CALLCHAIN_V1_INSTALLED */
+/* CALLCHAIN_V1: opt-in return-address and allocation-base trace.
+ * VirtualQuery is read-only; no module lookup/loader lock or stack unwinding.
+ * The caller is one immediate return address, NOT a full call stack. */
+static BOOL callchain_enabled(void)
+{
+    char flag[2];
+    return GetEnvironmentVariableA("WINE_CALLCHAIN_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1';
+}
+static void *callchain_base(const void *pc)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(pc, &mbi, sizeof(mbi)) ? mbi.AllocationBase : NULL;
+}
+#define CALLCHAIN_PC __builtin_return_address(0)
+#define CALLCHAIN_BASE callchain_base(CALLCHAIN_PC)
+
+/* REFTRACE_V1_INSTALLED */
+static BOOL reftrace_conn_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_RPREF_TRACE",value,sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* HANDLE_PAIR v4: diagnostics only; no HANDLE ownership changes. */
+static BOOL handle_pair_rpc_diag_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_RPCRT4_NP_HANDLE_PAIR_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* Read-only RPC lifecycle probe, opt-in; no change to connection lifetime. */
+static BOOL rpcrt4_np_lifetime_diag(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_RPCRT4_NP_LIFETIME_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
 
 static RpcConnection *rpcrt4_spawn_connection(RpcConnection *old_connection);
 
@@ -85,12 +125,19 @@ static void release_np_event(RpcConnection_np *connection, HANDLE event)
 {
     event = InterlockedExchangePointer(&connection->event_cache, event);
     if (event)
+    {
+        if (handle_pair_rpc_diag_enabled())
+            WARN("NP_PAIR event=cache_close_call pid=%lu tid=%lu conn=%p event_handle=%p endpoint=\"%s\"\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), &connection->common, event,
+                 connection->common.Endpoint ? connection->common.Endpoint : "");
         CloseHandle(event);
+    }
 }
 
 static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
 {
     RpcConnection_np *connection = (RpcConnection_np *) conn;
+    DWORD error;
 
     TRACE("listening on %s\n", connection->listen_pipe);
 
@@ -98,15 +145,23 @@ static RPC_STATUS rpcrt4_conn_create_pipe(RpcConnection *conn)
                                         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
                                         PIPE_UNLIMITED_INSTANCES,
                                         RPC_MAX_PACKET_SIZE, RPC_MAX_PACKET_SIZE, 5000, NULL);
+    error = GetLastError();
+    if (handle_pair_rpc_diag_enabled())
+        WARN("NP_PAIR event=pipe_open pid=%lu tid=%lu conn=%p pipe=%p endpoint=\"%s\"\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), conn, connection->pipe,
+             conn->Endpoint ? conn->Endpoint : "");
     if (connection->pipe == INVALID_HANDLE_VALUE)
     {
-        WARN("CreateNamedPipe failed with error %ld\n", GetLastError());
-        if (GetLastError() == ERROR_FILE_EXISTS)
+        WARN("CreateNamedPipe failed with error %ld\n", error);
+        if (error == ERROR_FILE_EXISTS)
             return RPC_S_DUPLICATE_ENDPOINT;
         else
             return RPC_S_CANT_CREATE_ENDPOINT;
     }
 
+    if (rpcrt4_np_lifetime_diag() && conn->server)
+        WARN("NP_LIFE event=pipe_create tid=%lu conn=%p pipe=%p ref=%ld endpoint=%s\n",
+             GetCurrentThreadId(), conn, connection->pipe, conn->ref, debugstr_a(conn->Endpoint));
     return RPC_S_OK;
 }
 
@@ -228,7 +283,15 @@ static RPC_STATUS rpcrt4_protseq_ncalrpc_open_endpoint(RpcServerProtseq* protseq
   EnterCriticalSection(&protseq->cs);
   list_add_head(&protseq->listeners, &Connection->protseq_entry);
   Connection->protseq = protseq;
+  if (handle_pair_rpc_diag_enabled())
+      WARN("NP_PAIR event=listener_add pid=%lu tid=%lu conn=%p ps=%p pipe=%p endpoint=\"%s\"\n",
+           GetCurrentProcessId(), GetCurrentThreadId(), Connection, protseq,
+           ((RpcConnection_np *)Connection)->pipe, Connection->Endpoint ? Connection->Endpoint : "");
   LeaveCriticalSection(&protseq->cs);
+  if (rpcrt4_np_lifetime_diag())
+      WARN("NP_LIFE event=endpoint_add type=ncalrpc tid=%lu conn=%p ps=%p ref=%ld pipe=%p status=%lu endpoint=%s\n",
+           GetCurrentThreadId(), Connection, protseq, Connection->ref,
+           ((RpcConnection_np *)Connection)->pipe, r, debugstr_a(Connection->Endpoint));
 
   return r;
 }
@@ -288,7 +351,15 @@ static RPC_STATUS rpcrt4_protseq_ncacn_np_open_endpoint(RpcServerProtseq *protse
   EnterCriticalSection(&protseq->cs);
   list_add_head(&protseq->listeners, &Connection->protseq_entry);
   Connection->protseq = protseq;
+  if (handle_pair_rpc_diag_enabled())
+      WARN("NP_PAIR event=listener_add pid=%lu tid=%lu conn=%p ps=%p pipe=%p endpoint=\"%s\"\n",
+           GetCurrentProcessId(), GetCurrentThreadId(), Connection, protseq,
+           ((RpcConnection_np *)Connection)->pipe, Connection->Endpoint ? Connection->Endpoint : "");
   LeaveCriticalSection(&protseq->cs);
+  if (rpcrt4_np_lifetime_diag())
+      WARN("NP_LIFE event=endpoint_add type=ncacn_np tid=%lu conn=%p ps=%p ref=%ld pipe=%p status=%lu endpoint=%s\n",
+           GetCurrentThreadId(), Connection, protseq, Connection->ref,
+           ((RpcConnection_np *)Connection)->pipe, r, debugstr_a(Connection->Endpoint));
 
   return r;
 }
@@ -298,6 +369,10 @@ static void rpcrt4_conn_np_handoff(RpcConnection_np *old_npc, RpcConnection_np *
     /* because of the way named pipes work, we'll transfer the connected pipe
      * to the child, then reopen the server binding to continue listening */
 
+    if (handle_pair_rpc_diag_enabled())
+        WARN("NP_PAIR event=handoff pid=%lu tid=%lu old=%p child=%p pipe=%p endpoint=\"%s\"\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), old_npc, new_npc, old_npc->pipe,
+             old_npc->common.Endpoint ? old_npc->common.Endpoint : "");
     new_npc->pipe = old_npc->pipe;
     old_npc->pipe = 0;
     assert(!old_npc->listen_event);
@@ -428,19 +503,49 @@ static int rpcrt4_conn_np_write(RpcConnection *conn, const void *buffer, unsigne
 static int rpcrt4_conn_np_close(RpcConnection *conn)
 {
     RpcConnection_np *connection = (RpcConnection_np *) conn;
+    if (rpcrt4_np_lifetime_diag() && conn->server)
+        WARN("NP_LIFE event=pipe_close tid=%lu conn=%p ref=%ld pipe=%p listen_event=%p cached_event=%p endpoint=%s\n",
+             GetCurrentThreadId(), conn, conn->ref, connection->pipe, connection->listen_event,
+             connection->event_cache, debugstr_a(conn->Endpoint));
+    if (handle_pair_rpc_diag_enabled())
+        WARN("NP_PAIR event=close_begin pid=%lu tid=%lu conn=%p ref=%ld pipe=%p event_handle=%p cache=%p endpoint=\"%s\"\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), conn, conn->ref,
+             connection->pipe, connection->listen_event, connection->event_cache,
+             conn->Endpoint ? conn->Endpoint : "");
+    /* OLE_ENDPOINT_V5: the listener has been detached and acknowledged by
+     * the RPC server thread; cancel the pending listen before pipe close. */
+    if (!conn->protseq && connection->listen_event && connection->pipe)
+    {
+        IO_STATUS_BLOCK cancel_status;
+        NTSTATUS status = NtCancelIoFileEx(connection->pipe, &connection->io_status, &cancel_status);
+        WARN("OLE_ENDPOINT_V5 event=listen_cancel pid=%lu tid=%lu conn=%p pipe=%p status=%lx\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), conn, connection->pipe, status);
+    }
     if (connection->pipe)
     {
         FlushFileBuffers(connection->pipe);
+        if (handle_pair_rpc_diag_enabled())
+            WARN("NP_PAIR event=pipe_close_call pid=%lu tid=%lu conn=%p pipe=%p endpoint=\"%s\"\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), conn, connection->pipe,
+                 conn->Endpoint ? conn->Endpoint : "");
         CloseHandle(connection->pipe);
         connection->pipe = 0;
     }
     if (connection->listen_event)
     {
+        if (handle_pair_rpc_diag_enabled())
+            WARN("NP_PAIR event=listen_close_call pid=%lu tid=%lu conn=%p event_handle=%p endpoint=\"%s\"\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), conn, connection->listen_event,
+                 conn->Endpoint ? conn->Endpoint : "");
         CloseHandle(connection->listen_event);
         connection->listen_event = 0;
     }
     if (connection->event_cache)
     {
+        if (handle_pair_rpc_diag_enabled())
+            WARN("NP_PAIR event=cache_close_call pid=%lu tid=%lu conn=%p event_handle=%p endpoint=\"%s\"\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), conn, connection->event_cache,
+                 conn->Endpoint ? conn->Endpoint : "");
         CloseHandle(connection->event_cache);
         connection->event_cache = 0;
     }
@@ -681,6 +786,10 @@ static void *rpcrt4_protseq_np_get_wait_array(RpcServerProtseq *protseq, void *p
             }
 
             conn->listen_event = event;
+            if (handle_pair_rpc_diag_enabled())
+                WARN("NP_PAIR event=listen_attach pid=%lu tid=%lu conn=%p pipe=%p event_handle=%p endpoint=\"%s\"\n",
+                     GetCurrentProcessId(), GetCurrentThreadId(), &conn->common, conn->pipe,
+                     event, conn->common.Endpoint ? conn->common.Endpoint : "");
         }
         (*count)++;
     }
@@ -701,6 +810,22 @@ static void *rpcrt4_protseq_np_get_wait_array(RpcServerProtseq *protseq, void *p
         if (conn->listen_event)
             objs[(*count)++] = conn->listen_event;
     }
+    if (rpcrt4_np_lifetime_diag() &&
+        (*count == 2 || *count == 64 || *count == 65 || *count == 80 || *count == 141))
+    {
+        unsigned int index = 0;
+        WARN("NP_LIFE event=snapshot tid=%lu ps=%p count=%u listeners=%u\n",
+             GetCurrentThreadId(), protseq, *count, *count - 1);
+        LIST_FOR_EACH_ENTRY(conn, &protseq->listeners, RpcConnection_np, common.protseq_entry)
+        {
+            /* Full dump only at limit crossing and final test size. */
+            if (*count == 65 || *count == 141 || index < 2 || index >= *count - 3)
+                WARN("NP_LIFE event=listener tid=%lu ps=%p index=%u conn=%p ref=%ld pipe=%p event=%p endpoint=%s\n",
+                     GetCurrentThreadId(), protseq, index, &conn->common, conn->common.ref,
+                     conn->pipe, conn->listen_event, debugstr_a(conn->common.Endpoint));
+            index++;
+        }
+    }
     LeaveCriticalSection(&protseq->cs);
     return objs;
 }
@@ -710,6 +835,44 @@ static void rpcrt4_protseq_np_free_wait_array(RpcServerProtseq *protseq, void *a
     free(array);
 }
 
+/* Wait for more than MAXIMUM_WAIT_OBJECTS named-pipe events in batches.
+ * NP listen events are manual-reset and mgr_event is auto-reset. */
+static DWORD rpcrt4_protseq_np_wait_many(unsigned int count, HANDLE *objs)
+{
+    unsigned int offset, batch;
+    DWORD res;
+
+    for (;;)
+    {
+        for (offset = 0; offset < count; offset += batch)
+        {
+            batch = count - offset;
+            if (batch > MAXIMUM_WAIT_OBJECTS) batch = MAXIMUM_WAIT_OBJECTS;
+            res = WaitForMultipleObjectsEx(batch, objs + offset, FALSE, 0, TRUE);
+            if (res == WAIT_IO_COMPLETION) break;
+            if (res == WAIT_FAILED) return res;
+            if (res < WAIT_OBJECT_0 + batch)
+                return res + offset;
+            if (res != WAIT_TIMEOUT)
+            {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return WAIT_FAILED;
+            }
+        }
+        if (res == WAIT_IO_COMPLETION) continue;
+
+        /* Allow manager changes to interrupt the bounded poll promptly.
+         * Manual-reset NP listen events remain signaled until processed. */
+        res = WaitForMultipleObjectsEx(1, objs, FALSE, 10, TRUE);
+        if (res == WAIT_OBJECT_0 || res == WAIT_FAILED) return res;
+        if (res != WAIT_TIMEOUT && res != WAIT_IO_COMPLETION)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return WAIT_FAILED;
+        }
+    }
+}
+
 static int rpcrt4_protseq_np_wait_for_new_connection(RpcServerProtseq *protseq, unsigned int count, void *wait_array)
 {
     HANDLE b_handle;
@@ -717,9 +880,12 @@ static int rpcrt4_protseq_np_wait_for_new_connection(RpcServerProtseq *protseq, 
     DWORD res;
     RpcConnection *cconn = NULL;
     RpcConnection_np *conn;
-    
+    BOOL poll = count > MAXIMUM_WAIT_OBJECTS;
+
     if (!objs)
         return -1;
+    if (rpcrt4_np_lifetime_diag() && count >= MAXIMUM_WAIT_OBJECTS - 1)
+        WARN("np wait count=%u listeners=%u strategy=%s\n", count, count - 1, poll ? "poll" : "legacy");
 
     do
     {
@@ -727,14 +893,15 @@ static int rpcrt4_protseq_np_wait_for_new_connection(RpcServerProtseq *protseq, 
          * overlapped I/O implementation in Wine we need to free some memory
          * by the file user APC being called, even if no completion routine was
          * specified at the time of starting the async operation */
-        res = WaitForMultipleObjectsEx(count, objs, FALSE, INFINITE, TRUE);
+        res = poll ? rpcrt4_protseq_np_wait_many(count, objs) :
+                     WaitForMultipleObjectsEx(count, objs, FALSE, INFINITE, TRUE);
     } while (res == WAIT_IO_COMPLETION);
 
     if (res == WAIT_OBJECT_0)
         return 0;
     else if (res == WAIT_FAILED)
     {
-        ERR("wait failed with error %ld\n", GetLastError());
+        ERR("wait failed with error %ld, wait handle count %u\n", GetLastError(), count);
         return -1;
     }
     else
@@ -3320,6 +3487,15 @@ RPC_STATUS RPCRT4_CreateConnection(RpcConnection** Connection, BOOL server,
 
   TRACE("connection: %p\n", NewConnection);
   *Connection = NewConnection;
+    if (reftrace_conn_enabled())
+        WARN("RPREF_TRACE event=create pid=%lu tid=%lu conn=%p ref=%ld server=%u endpoint=%s\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), NewConnection,
+             NewConnection->ref, NewConnection->server,
+             NewConnection->Endpoint ? NewConnection->Endpoint : "");
+  if (rpcrt4_np_lifetime_diag() && server &&
+      (!strcmp(Protseq, "ncalrpc") || !strcmp(Protseq, "ncacn_np")))
+      WARN("NP_LIFE event=conn_create tid=%lu conn=%p ref=%ld type=%s endpoint=%s\n",
+           GetCurrentThreadId(), NewConnection, NewConnection->ref, Protseq, debugstr_a(NewConnection->Endpoint));
 
   return RPC_S_OK;
 }
@@ -3336,6 +3512,10 @@ static RpcConnection *rpcrt4_spawn_connection(RpcConnection *old_connection)
         return NULL;
 
     rpcrt4_conn_handoff(old_connection, connection);
+    if (rpcrt4_np_lifetime_diag() && old_connection->server)
+        WARN("NP_LIFE event=handoff tid=%lu old=%p child=%p old_ref=%ld child_ref=%ld endpoint=%s\n",
+             GetCurrentThreadId(), old_connection, connection, old_connection->ref, connection->ref,
+             debugstr_a(old_connection->Endpoint));
     if (old_connection->protseq)
     {
         EnterCriticalSection(&old_connection->protseq->cs);
@@ -3365,12 +3545,27 @@ void rpcrt4_conn_release_and_wait(RpcConnection *connection)
 RpcConnection *RPCRT4_GrabConnection(RpcConnection *connection)
 {
     LONG ref = InterlockedIncrement(&connection->ref);
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=connection_grab pid=%lu tid=%lu conn=%p refs=%ld caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), connection, ref, CALLCHAIN_PC, CALLCHAIN_BASE);
+    if (reftrace_conn_enabled())
+        WARN("RPREF_TRACE event=grab pid=%lu tid=%lu conn=%p ref=%ld server=%u endpoint=%s\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), connection,
+             ref, connection->server, connection->Endpoint ? connection->Endpoint : "");
     TRACE("%p ref=%lu\n", connection, ref);
+    if (rpcrt4_np_lifetime_diag() && connection->server)
+        WARN("NP_LIFE event=addref tid=%lu conn=%p ref=%ld endpoint=%s\n",
+             GetCurrentThreadId(), connection, ref, debugstr_a(connection->Endpoint));
     return connection;
 }
 
 void RPCRT4_ReleaseConnection(RpcConnection *connection)
 {
+    BOOL trace_refs = reftrace_conn_enabled();
+    BOOL trace_lifetime = rpcrt4_np_lifetime_diag() && connection->server;
+    const char *endpoint = (trace_refs || trace_lifetime) ? debugstr_a(connection->Endpoint) : NULL;
+    BOOL server = trace_refs && connection->server;
+    RpcServerProtseq *protseq = trace_lifetime ? connection->protseq : NULL;
     LONG ref;
 
     /* protseq stores a list of active connections, but does not own references to them.
@@ -3391,7 +3586,16 @@ void RPCRT4_ReleaseConnection(RpcConnection *connection)
     }
 
     TRACE("%p ref=%lu\n", connection, ref);
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=connection_release pid=%lu tid=%lu conn=%p refs=%ld caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), connection, ref, CALLCHAIN_PC, CALLCHAIN_BASE);
+    if (trace_refs)
+        WARN("RPREF_TRACE event=release pid=%lu tid=%lu conn=%p ref=%ld server=%u endpoint=%s\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), connection, ref, server, endpoint);
 
+    if (trace_lifetime)
+        WARN("NP_LIFE event=release tid=%lu conn=%p ref=%ld ps=%p endpoint=%s\n",
+             GetCurrentThreadId(), connection, ref, protseq, endpoint);
     if (!ref)
     {
         RPCRT4_CloseConnection(connection);

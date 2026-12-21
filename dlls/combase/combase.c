@@ -3567,6 +3567,14 @@ HRESULT WINAPI CoRegisterActivationFilter(IActivationFilter *filter)
     return E_NOTIMPL;
 }
 
+/* GIT_EARLY_EXIT_V1: thread-detach observations ONLY. No COM activity. */
+static BOOL git_early_exit_trace_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_GIT_EARLY_EXIT_TRACE", value, sizeof(value)) == 1 &&
+           value[0] == '1';
+}
+
 static void com_cleanup_tlsdata(void)
 {
     struct tlsdata *tlsdata = NtCurrentTeb()->ReservedForOle;
@@ -3576,7 +3584,33 @@ static void com_cleanup_tlsdata(void)
         return;
 
     if (tlsdata->apt)
+    {
+        /* GIT_EARLY_EXIT_V1: log before the existing apartment_release call.
+         * This runs from DLL_THREAD_DETACH under loader constraints; NEVER
+         * dispatch COM calls or release GIT proxy pointers at this point. */
+        BOOL early_trace = git_early_exit_trace_enabled();
+        if (early_trace)
+        {
+            struct apartment *early_apt = tlsdata->apt;
+            struct init_spy *early_spy;
+            unsigned int spy_count = 0, active_spies = 0;
+            LIST_FOR_EACH_ENTRY(early_spy, &tlsdata->spies, struct init_spy, entry)
+            {
+                ++spy_count;
+                if (early_spy->spy) ++active_spies;
+            }
+            WARN("GIT_EARLY_EXIT_V1 event=pre_apartment_release pid=%lu tid=%lu tls=%p apt=%p apt_tid=%lu refs=%ld destroying=%u multi=%u inits=%lu spies=%u active_spies=%u context=%p phase=dll_thread_detach loader=1\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), tlsdata, early_apt,
+                 early_apt->tid, ReadNoFence(&early_apt->refs),
+                 early_apt->being_destroyed, early_apt->multi_threaded,
+                 (DWORD)tlsdata->inits, spy_count, active_spies, tlsdata->context_token);
+        }
         apartment_release(tlsdata->apt);
+        /* Do NOT dereference tlsdata->apt: apartment_release() may free it. */
+        if (early_trace)
+            WARN("GIT_EARLY_EXIT_V1 event=post_apartment_release pid=%lu tid=%lu tls=%p apt=%p phase=dll_thread_detach loader=1\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), tlsdata, tlsdata->apt);
+    }
     if (tlsdata->implicit_mta_cookie)
         apartment_decrement_mta_usage(tlsdata->implicit_mta_cookie);
 
