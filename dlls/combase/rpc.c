@@ -35,6 +35,46 @@
 #include "irpcss.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(ole);
+/* CALLCHAIN_V1_INSTALLED */
+/* CALLCHAIN_V1: opt-in return-address and allocation-base trace.
+ * VirtualQuery is read-only; no module lookup/loader lock or stack unwinding.
+ * The caller is one immediate return address, NOT a full call stack. */
+static BOOL callchain_enabled(void)
+{
+    char flag[2];
+    return GetEnvironmentVariableA("WINE_CALLCHAIN_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1';
+}
+static void *callchain_base(const void *pc)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(pc, &mbi, sizeof(mbi)) ? mbi.AllocationBase : NULL;
+}
+#define CALLCHAIN_PC __builtin_return_address(0)
+#define CALLCHAIN_BASE callchain_base(CALLCHAIN_PC)
+
+/* REFTRACE_V1_INSTALLED */
+static BOOL reftrace_crpc_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_CRPC_TRACE",value,sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* HANDLE_PAIR v4: diagnostics only; no COM/RPC lifetime changes. */
+static BOOL handle_pair_com_diag_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_COM_RPC_HANDLE_PAIR_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* Read-only COM RPC endpoint diagnostic, opt-in. */
+static BOOL combase_rpc_lifetime_diag_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_COM_APT_LIFETIME_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
 
 static void __RPC_STUB dispatch_rpc(RPC_MESSAGE *msg);
 
@@ -1013,7 +1053,12 @@ static HRESULT WINAPI RpcChannelBuffer_QueryInterface(IRpcChannelBuffer *iface, 
 static ULONG WINAPI RpcChannelBuffer_AddRef(LPRPCCHANNELBUFFER iface)
 {
     RpcChannelBuffer *This = (RpcChannelBuffer *)iface;
-    return InterlockedIncrement(&This->refs);
+    ULONG refs = InterlockedIncrement(&This->refs);
+
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=channel_addref pid=%lu tid=%lu chan=%p refs=%lu caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, refs, CALLCHAIN_PC, CALLCHAIN_BASE);
+    return refs;
 }
 
 static ULONG WINAPI ServerRpcChannelBuffer_Release(LPRPCCHANNELBUFFER iface)
@@ -1032,12 +1077,23 @@ static ULONG WINAPI ServerRpcChannelBuffer_Release(LPRPCCHANNELBUFFER iface)
 static ULONG WINAPI ClientRpcChannelBuffer_Release(LPRPCCHANNELBUFFER iface)
 {
     ClientRpcChannelBuffer *This = (ClientRpcChannelBuffer *)iface;
-    ULONG ref;
+    BOOL trace_chain = callchain_enabled(), trace_refs = reftrace_crpc_enabled();
+    RPC_BINDING_HANDLE bind = (trace_chain || trace_refs) ? This->bind : NULL;
+    HANDLE event = trace_refs ? ReadPointerNoFence(&This->event) : NULL;
+    ULONG ref = InterlockedDecrement(&This->super.refs);
 
-    ref = InterlockedDecrement(&This->super.refs);
+    if (trace_chain)
+        WARN("CALLCHAIN_TRACE event=channel_release pid=%lu tid=%lu chan=%p refs=%lu bind=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, ref, bind, CALLCHAIN_PC, CALLCHAIN_BASE);
+    if (trace_refs)
+        WARN("CRPC_TRACE event=release pid=%lu tid=%lu chan=%p refs=%lu cached_event=%p bind=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, ref, event, bind);
     if (ref)
         return ref;
 
+    if (reftrace_crpc_enabled())
+        WARN("CRPC_TRACE event=destroy pid=%lu tid=%lu chan=%p event_handle=%p bind=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->event, This->bind);
     if (This->event) CloseHandle(This->event);
     RpcBindingFree(&This->bind);
     free(This);
@@ -1147,11 +1203,18 @@ static HANDLE ClientRpcChannelBuffer_GetEventHandle(ClientRpcChannelBuffer *This
     * to ResetEvent */
     if (!event) event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
+    if (reftrace_crpc_enabled())
+        WARN("CRPC_TRACE event=get_event pid=%lu tid=%lu chan=%p refs=%ld event_handle=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->super.refs, event);
     return event;
 }
 
 static void ClientRpcChannelBuffer_ReleaseEventHandle(ClientRpcChannelBuffer *This, HANDLE event)
 {
+    if (reftrace_crpc_enabled())
+        WARN("CRPC_TRACE event=return_event pid=%lu tid=%lu chan=%p refs=%ld event_handle=%p cached_before=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), This, This->super.refs, event, This->event);
+
     if (InterlockedCompareExchangePointer(&This->event, event, NULL))
         /* already a handle cached in This */
         CloseHandle(event);
@@ -2183,6 +2246,11 @@ void rpc_start_remoting(struct apartment *apt)
         RPC_STATUS status;
 
         get_rpc_endpoint(endpoint, &apt->oxid);
+        if (combase_rpc_lifetime_diag_enabled())
+            WARN("APT_LIFE event=remoting_begin pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld endpoint=%s\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs,
+                 apt->multi_threaded, apt->remoting_started, debugstr_w(endpoint));
 
         status = RpcServerUseProtseqEpW(
             rpctransportW,
@@ -2191,6 +2259,15 @@ void rpc_start_remoting(struct apartment *apt)
             NULL);
         if (status != RPC_S_OK)
             ERR("Couldn't register endpoint %s\n", debugstr_w(endpoint));
+        if (handle_pair_com_diag_enabled())
+            WARN("APT_PAIR event=endpoint pid=%lu tid=%lu apt=%p oxid=%08lx%08lx status=%lu endpoint=%s\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, status, debugstr_w(endpoint));
+        if (combase_rpc_lifetime_diag_enabled())
+            WARN("APT_LIFE event=remoting_endpoint pid=%lu tid=%lu apt=%p apt_tid=%lu oxid=%08lx%08lx refs=%ld multi=%u remoting=%ld status=%lu endpoint=%s\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), apt, apt->tid,
+                 (DWORD)(apt->oxid >> 32), (DWORD)apt->oxid, apt->refs,
+                 apt->multi_threaded, apt->remoting_started, status, debugstr_w(endpoint));
 
         /* FIXME: move remote unknown exporting into this function */
     }

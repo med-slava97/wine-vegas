@@ -45,6 +45,21 @@
 #include "secext.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rpc);
+/* REFTRACE_V1_INSTALLED */
+static BOOL reftrace_ps_enabled(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_PSREF_TRACE",value,sizeof(value)) == 1 && value[0] == '1';
+}
+
+
+/* Read-only RPC interface/endpoint lifetime probe. */
+static BOOL rpcrt4_server_lifetime_diag(void)
+{
+    char value[2];
+    return GetEnvironmentVariableA("WINE_RPCRT4_NP_LIFETIME_DIAG", value, sizeof(value)) == 1 && value[0] == '1';
+}
+
 
 typedef struct _RpcPacket
 {
@@ -674,6 +689,8 @@ static DWORD CALLBACK RPCRT4_server_thread(LPVOID the_arg)
       set_ready_event = TRUE;
   }
 
+  if (rpcrt4_server_lifetime_diag())
+    WARN("NP_LIFE event=server_shutdown tid=%lu ps=%p res=%d\n", GetCurrentThreadId(), cps, res);
   TRACE("closing connections\n");
 
   EnterCriticalSection(&cps->cs);
@@ -726,6 +743,122 @@ static void RPCRT4_sync_with_server_thread(RpcServerProtseq *ps)
   ReleaseMutex(ps->mgr_mutex);
 }
 
+/* OLE_ENDPOINT_V5: Wine-private retirement of one COM ncalrpc listener.
+ * Do not close an RPC wait handle before the listener thread has acknowledged
+ * rebuilding its wait array. Accepted RPC client connections are untouched.
+ */
+RPC_STATUS WINAPI WineOleUnregisterEndpoint(const WCHAR *endpoint);
+RPC_STATUS WINAPI WineOleUnregisterEndpoint(const WCHAR *endpoint)
+{
+    const WCHAR prefix[] = L"\\pipe\\OLE_";
+    char name[40];
+    RpcServerProtseq *ps;
+    RpcConnection *conn, *victim = NULL;
+    unsigned int i, j, pid = 0, digit;
+    BOOL synced = FALSE;
+    DWORD wait_result;
+    RPC_STATUS result = RPC_S_INVALID_ARG;
+
+    if (!endpoint) return result;
+    for (i = 0; i < ARRAY_SIZE(prefix) - 1; ++i)
+        if (endpoint[i] != prefix[i]) return result;
+    for (j = 0; j < 16; ++j)
+    {
+        WCHAR c = endpoint[i + j];
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        else return result;
+        if (j < 8) pid = (pid << 4) | digit;
+    }
+    if (endpoint[i + 16] || pid != GetCurrentProcessId()) return result;
+    for (j = 0; j < i + 16; ++j) name[j] = (char)endpoint[j];
+    name[i + 16] = 0;
+
+    EnterCriticalSection(&server_cs);
+    LIST_FOR_EACH_ENTRY(ps, &protseqs, RpcServerProtseq, entry)
+    {
+        BOOL listening;
+        if (strcmp(ps->Protseq, "ncalrpc")) continue;
+
+        /* Serialize the handshake with start/stop/sync operations, which use
+         * this same manager mutex. Never wait while holding ps->cs. */
+        listening = ps->server_thread != NULL;
+        if (listening)
+        {
+            if (!std_listen || !ps->mgr_mutex || !ps->server_ready_event ||
+                GetThreadId(ps->server_thread) == GetCurrentThreadId())
+            {
+                result = RPC_S_CALL_FAILED;
+                break;
+            }
+            wait_result = WaitForSingleObject(ps->mgr_mutex, 10000);
+            if (wait_result != WAIT_OBJECT_0)
+            {
+                if (wait_result == WAIT_ABANDONED) ReleaseMutex(ps->mgr_mutex);
+                result = RPC_S_CALL_FAILED;
+                break;
+            }
+        }
+
+        EnterCriticalSection(&ps->cs);
+        LIST_FOR_EACH_ENTRY(conn, &ps->listeners, RpcConnection, protseq_entry)
+        {
+            if (!conn->Endpoint || strcmp(conn->Endpoint, name)) continue;
+            if (conn->ref != 1)
+            {
+                result = RPC_S_CALL_FAILED;
+                break;
+            }
+            /* Detach, but keep the connection and its HANDLEs alive until the
+             * server thread has stopped using its previous wait array. */
+            list_remove(&conn->protseq_entry);
+            conn->protseq = NULL; /* RPCRT4_ReleaseConnection must not unlink twice */
+            victim = conn;
+            break;
+        }
+        LeaveCriticalSection(&ps->cs);
+
+        if (!victim)
+        {
+            if (result != RPC_S_CALL_FAILED) result = EPT_S_NOT_REGISTERED;
+            if (listening) ReleaseMutex(ps->mgr_mutex);
+            break;
+        }
+
+        if (listening)
+        {
+            /* Prior syncs have consumed their auto-reset event under mgr_mutex.
+             * Reset defensively to avoid mistaking an old signal for an ack. */
+            ResetEvent(ps->server_ready_event);
+            ps->ops->signal_state_changed(ps);
+            wait_result = WaitForSingleObject(ps->server_ready_event, 10000);
+            synced = wait_result == WAIT_OBJECT_0;
+            ReleaseMutex(ps->mgr_mutex);
+        }
+        else synced = TRUE; /* no RPC server thread can reference a wait array */
+
+        if (!synced)
+        {
+            /* FAIL CLOSED: intentionally retain detached connection and HANDLEs.
+             * Closing here could cause the server thread to use freed memory. */
+            WARN("OLE_ENDPOINT_V5 event=sync_failed pid=%lu tid=%lu endpoint=\"%s\" conn=%p wait=%lu\n",
+                 GetCurrentProcessId(), GetCurrentThreadId(), name, victim, wait_result);
+            result = RPC_S_CALL_FAILED;
+            break;
+        }
+        TRACE("OLE_ENDPOINT_V5 event=removed pid=%lu tid=%lu endpoint=\"%s\" conn=%p ref=%ld\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), name, victim, victim->ref);
+        /* Refcount 1 is the listener's own reference. This triggers normal
+         * transport close (pipe + event) and releases the connection object. */
+        RPCRT4_ReleaseConnection(victim);
+        result = RPC_S_OK;
+        break;
+    }
+    LeaveCriticalSection(&server_cs);
+    return result;
+}
+
 static RPC_STATUS RPCRT4_start_listen_protseq(RpcServerProtseq *ps, BOOL auto_listen)
 {
   RPC_STATUS status = RPC_S_OK;
@@ -735,6 +868,9 @@ static RPC_STATUS RPCRT4_start_listen_protseq(RpcServerProtseq *ps, BOOL auto_li
 
   if (!ps->mgr_mutex) ps->mgr_mutex = CreateMutexW(NULL, FALSE, NULL);
   if (!ps->server_ready_event) ps->server_ready_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (reftrace_ps_enabled())
+      WARN("PSREF_TRACE event=start pid=%lu tid=%lu ps=%p mutex=%p ready_event=%p\n",
+           GetCurrentProcessId(), GetCurrentThreadId(), ps, ps->mgr_mutex, ps->server_ready_event);
   ps->server_thread = CreateThread(NULL, 0, RPCRT4_server_thread, ps, 0, NULL);
   if (!ps->server_thread)
     status = RPC_S_OUT_OF_RESOURCES;
@@ -839,6 +975,9 @@ static RPC_STATUS RPCRT4_use_protseq(RpcServerProtseq* ps, const char *endpoint)
 {
   RPC_STATUS status;
 
+  if (rpcrt4_server_lifetime_diag())
+      WARN("NP_LIFE event=use_protseq tid=%lu ps=%p endpoint=%s\n",
+           GetCurrentThreadId(), ps, debugstr_a(endpoint));
   EnterCriticalSection(&ps->cs);
 
   if (RPCRT4_protseq_is_endpoint_registered(ps, endpoint))
@@ -981,6 +1120,9 @@ static void destroy_serverprotoseq(RpcServerProtseq *ps)
     free(ps->Protseq);
     ps->cs.DebugInfo->Spare[0] = 0;
     DeleteCriticalSection(&ps->cs);
+    if (reftrace_ps_enabled())
+        WARN("PSREF_TRACE event=destroy pid=%lu tid=%lu ps=%p mutex=%p ready_event=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), ps, ps->mgr_mutex, ps->server_ready_event);
     CloseHandle(ps->mgr_mutex);
     CloseHandle(ps->server_ready_event);
     list_remove(&ps->entry);
@@ -1239,6 +1381,9 @@ RPC_STATUS WINAPI RpcServerUnregisterIf( RPC_IF_HANDLE IfSpec, UUID* MgrTypeUuid
     return RPC_S_UNKNOWN_IF;
   }
 
+  if (rpcrt4_server_lifetime_diag())
+    WARN("NP_LIFE event=unregister_if tid=%lu ifspec=%p completed=%u (listeners unchanged here)\n",
+         GetCurrentThreadId(), IfSpec, completed);
   if (completed)
     free(cif);
   else if (event) {

@@ -453,6 +453,7 @@
 @ stdcall RpcServerUseProtseqEpExA(str  long str  ptr ptr)
 @ stdcall RpcServerUseProtseqEpExW(wstr long wstr ptr ptr)
 @ stdcall RpcServerUseProtseqEpW(wstr long wstr ptr)
+@ stdcall WineOleUnregisterEndpoint(wstr)
 @ stub RpcServerUseProtseqExA
 @ stub RpcServerUseProtseqExW
 @ stub RpcServerUseProtseqIfA

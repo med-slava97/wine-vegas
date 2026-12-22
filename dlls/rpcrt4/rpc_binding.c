@@ -42,6 +42,23 @@
 #include "rpc_assoc.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(rpc);
+/* CALLCHAIN_V1_INSTALLED */
+/* CALLCHAIN_V1: opt-in return-address and allocation-base trace.
+ * VirtualQuery is read-only; no module lookup/loader lock or stack unwinding.
+ * The caller is one immediate return address, NOT a full call stack. */
+static BOOL callchain_enabled(void)
+{
+    char flag[2];
+    return GetEnvironmentVariableA("WINE_CALLCHAIN_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1';
+}
+static void *callchain_base(const void *pc)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(pc, &mbi, sizeof(mbi)) ? mbi.AllocationBase : NULL;
+}
+#define CALLCHAIN_PC __builtin_return_address(0)
+#define CALLCHAIN_BASE callchain_base(CALLCHAIN_PC)
+
 
 LPSTR RPCRT4_strdupWtoA(LPCWSTR src)
 {
@@ -236,6 +253,11 @@ void RPCRT4_AddRefBinding(RpcBinding* Binding)
 
 RPC_STATUS RPCRT4_ReleaseBinding(RpcBinding* Binding)
 {
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=binding_release pid=%lu tid=%lu bind=%p refs=%ld assoc=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), Binding, Binding->refs, Binding->Assoc,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
   if (InterlockedDecrement(&Binding->refs))
     return RPC_S_OK;
 
@@ -256,6 +278,11 @@ RPC_STATUS RPCRT4_OpenBinding(RpcBinding* Binding, RpcConnection** Connection,
                               const RPC_SYNTAX_IDENTIFIER *TransferSyntax,
                               const RPC_SYNTAX_IDENTIFIER *InterfaceId, BOOL *from_cache)
 {
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=binding_open pid=%lu tid=%lu bind=%p assoc=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), Binding, Binding->Assoc,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
   TRACE("(Binding == ^%p)\n", Binding);
 
   if (!Binding->server) {
@@ -275,6 +302,11 @@ RPC_STATUS RPCRT4_OpenBinding(RpcBinding* Binding, RpcConnection** Connection,
 
 RPC_STATUS RPCRT4_CloseBinding(RpcBinding* Binding, RpcConnection* Connection)
 {
+    if (callchain_enabled())
+        WARN("CALLCHAIN_TRACE event=binding_close_conn pid=%lu tid=%lu bind=%p conn=%p assoc=%p caller=%p base=%p\n",
+             GetCurrentProcessId(), GetCurrentThreadId(), Binding, Connection, Binding->Assoc,
+             CALLCHAIN_PC, CALLCHAIN_BASE);
+
   TRACE("(Binding == ^%p)\n", Binding);
   if (!Connection) return RPC_S_OK;
   if (Binding->server) {
