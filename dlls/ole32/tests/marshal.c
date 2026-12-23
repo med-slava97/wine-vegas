@@ -4255,6 +4255,7 @@ static DWORD CALLBACK get_global_interface_proc(LPVOID pv)
 	HRESULT hr;
 	struct git_params *params = pv;
 	IClassFactory *cf;
+	DWORD cookie;
 
 	hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(params->git, params->cookie, &IID_IClassFactory, (void **)&cf);
 	ok(hr == CO_E_NOTINITIALIZED, "Got hr %#lx.\n", hr);
@@ -4263,8 +4264,25 @@ static DWORD CALLBACK get_global_interface_proc(LPVOID pv)
 
 	hr = IGlobalInterfaceTable_GetInterfaceFromGlobal(params->git, params->cookie, &IID_IClassFactory, (void **)&cf);
 	ok_ole_success(hr, IGlobalInterfaceTable_GetInterfaceFromGlobal);
+	if (SUCCEEDED(hr))
+	{
+	    /* Register a proxy, rather than the original object, in this apartment. */
+	    hr = IGlobalInterfaceTable_RegisterInterfaceInGlobal(params->git, (IUnknown *)cf, &IID_IClassFactory, &cookie);
+	    ok_ole_success(hr, IGlobalInterfaceTable_RegisterInterfaceInGlobal);
+	    if (SUCCEEDED(hr))
+	    {
+	        hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	        ok(hr == RPC_E_CHANGED_MODE, "Expected RPC_E_CHANGED_MODE, got %#lx.\n", hr);
 
-	IClassFactory_Release(cf);
+	        hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	        ok(hr == S_FALSE, "Expected S_FALSE, got %#lx.\n", hr);
+	        if (SUCCEEDED(hr)) CoUninitialize();
+
+	        hr = IGlobalInterfaceTable_RevokeInterfaceFromGlobal(params->git, cookie);
+	        ok_ole_success(hr, IGlobalInterfaceTable_RevokeInterfaceFromGlobal);
+	    }
+	    IClassFactory_Release(cf);
+	}
 
 	CoUninitialize();
 
