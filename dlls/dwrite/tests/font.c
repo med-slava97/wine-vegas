@@ -5413,6 +5413,7 @@ static void test_GetDesignGlyphAdvances(void)
 
 static void test_GetGlyphRunOutline(void)
 {
+    static const FLOAT small_sizes[] = { 0.75f, 1.0f, 1.5f };
     DWRITE_GLYPH_OFFSET offsets[2];
     IDWriteFactory *factory;
     IDWriteFontFile *file;
@@ -5420,6 +5421,7 @@ static void test_GetGlyphRunOutline(void)
     UINT32 codepoint;
     FLOAT advances[2];
     UINT16 glyphs[2];
+    unsigned int i;
     WCHAR *path;
     HRESULT hr;
     ULONG ref;
@@ -5522,6 +5524,23 @@ static void test_GetGlyphRunOutline(void)
         ok(g_startpoints[1].x == 230.5 && g_startpoints[1].y == -629.0, "1: got (%.2f,%.2f)\n", g_startpoints[1].x, g_startpoints[1].y);
     }
     CHECK_CALLED(setfillmode);
+
+    /* Small outlines retain the same geometry when scaled up. */
+    for (i = 0; i < ARRAY_SIZE(small_sizes); ++i)
+    {
+        FLOAT scale = 1024.0f / small_sizes[i];
+
+        g_startpoint_count = 0;
+        SET_EXPECT(setfillmode);
+        hr = IDWriteFontFace_GetGlyphRunOutline(face, small_sizes[i], glyphs, NULL, NULL, 1, FALSE, FALSE, &test_geomsink);
+        ok(hr == S_OK, "Size %.2f: unexpected hr %#lx.\n", small_sizes[i], hr);
+        CHECK_CALLED(setfillmode);
+        ok(g_startpoint_count == 1, "Size %.2f: got %d start points.\n", small_sizes[i], g_startpoint_count);
+        if (g_startpoint_count == 1)
+            ok(fabsf(g_startpoints[0].x * scale - 229.5f) < 0.1f && fabsf(g_startpoints[0].y * scale + 629.0f) < 0.1f,
+                    "Size %.2f: got scaled start point (%.2f, %.2f).\n", small_sizes[i], g_startpoints[0].x * scale,
+                    g_startpoints[0].y * scale);
+    }
 
     /* 0 glyph count */
     hr = IDWriteFontFace_GetGlyphRunOutline(face, 1024.0, glyphs, NULL, NULL, 0, FALSE, FALSE, &test_geomsink2);

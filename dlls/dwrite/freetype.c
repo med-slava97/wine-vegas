@@ -443,20 +443,33 @@ static NTSTATUS get_glyph_outline(void *args)
 {
     struct get_glyph_outline_params *params = args;
     FT_Face face = FaceFromObject(params->object);
+    FT_Int32 load_flags = FT_LOAD_NO_BITMAP;
+    FLOAT emsize = params->emsize, scale = 1.0f;
     FT_Size size;
 
-    if (!(size = freetype_set_face_size(face, params->emsize)))
+    /* Keep the outline independent of the rasterization size. Loading at
+     * the requested size loses precision at small or fractional em sizes. */
+    if (FT_IS_SCALABLE(face) && face->units_per_EM)
+    {
+        emsize = face->units_per_EM;
+        scale = params->emsize / emsize;
+        load_flags |= FT_LOAD_NO_HINTING;
+    }
+
+    if (!(size = freetype_set_face_size(face, emsize)))
         return STATUS_UNSUCCESSFUL;
 
-    if (!pFT_Load_Glyph(face, params->glyph, FT_LOAD_NO_BITMAP))
+    if (!pFT_Load_Glyph(face, params->glyph, load_flags))
     {
         FT_Outline *ft_outline = &face->glyph->outline;
         FT_Matrix m;
 
         if (params->outline->points.values)
         {
+            unsigned int i;
+
             if (params->simulations & DWRITE_FONT_SIMULATIONS_BOLD)
-                embolden_glyph_outline(ft_outline, params->emsize);
+                embolden_glyph_outline(ft_outline, emsize);
 
             m.xx = 1 << 16;
             m.xy = params->simulations & DWRITE_FONT_SIMULATIONS_OBLIQUE ? (1 << 16) / 3 : 0;
@@ -466,6 +479,11 @@ static NTSTATUS get_glyph_outline(void *args)
             pFT_Outline_Transform(ft_outline, &m);
 
             decompose_outline(ft_outline, params->outline);
+            for (i = 0; i < params->outline->points.count; ++i)
+            {
+                params->outline->points.values[i].x *= scale;
+                params->outline->points.values[i].y *= scale;
+            }
         }
         else
         {
