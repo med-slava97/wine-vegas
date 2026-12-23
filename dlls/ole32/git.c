@@ -279,7 +279,7 @@ static HRESULT WINAPI git_v4_spy_PreInitialize(IInitializeSpy *iface, DWORD mode
 
 static HRESULT WINAPI git_v4_spy_PostInitialize(IInitializeSpy *iface, HRESULT hr, DWORD model, DWORD refs)
 {
-    return S_OK;
+    return hr;
 }
 
 static HRESULT WINAPI git_v4_spy_PreUninitialize(IInitializeSpy *iface, DWORD refs)
