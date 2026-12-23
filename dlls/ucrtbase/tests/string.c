@@ -815,6 +815,45 @@ static void test__mbsncpy_s(void)
     _setmbcp(oldcp);
 }
 
+static void test__mbsncat_s(void)
+{
+    const unsigned char src[] = "\xb0\xb1Q";
+    unsigned char buf[8] = "ab";
+    int oldcp = _getmbcp();
+    errno_t err;
+
+    err = _mbsncat_s(NULL, 0, NULL, 0);
+    ok(!err, "got %d\n", err);
+    err = _mbsncat_s(buf, 5, (const unsigned char *)"cde", 2);
+    ok(!err, "got %d\n", err);
+    expect_bin(buf, "abcd", 5);
+
+    SET_EXPECT(invalid_parameter_handler);
+    err = _mbsncat_s(buf, 5, (const unsigned char *)"e", 1);
+    CHECK_CALLED(invalid_parameter_handler);
+    ok(err == ERANGE && errno == ERANGE, "got %d, errno %d\n", err, errno);
+    ok(!buf[0], "buffer was not cleared\n");
+
+    if (_setmbcp(936))
+    {
+        skip("Code page 936 is not available, skipping test.\n");
+        return;
+    }
+
+    memcpy(buf, "x", 2);
+    err = _mbsncat_s(buf, 4, src, 1);
+    ok(!err, "got %d\n", err);
+    expect_bin(buf, "x\xb0\xb1", 4);
+    err = _mbsncat_s_l(buf, 5, src, _TRUNCATE, NULL);
+    ok(err == STRUNCATE, "got %d\n", err);
+    expect_bin(buf, "x\xb0\xb1", 4);
+    err = _mbsncat_s(buf, sizeof(buf), src, _TRUNCATE);
+    ok(!err, "got %d\n", err);
+    expect_bin(buf, "x\xb0\xb1\xb0\xb1Q", 7);
+
+    _setmbcp(oldcp);
+}
+
 static void test_mbstowcs(void)
 {
     static const char mbs[] = { 0xc3, 0xa9, 0 };
@@ -856,5 +895,6 @@ START_TEST(string)
     test__mbbtype_l();
     test_strcmp();
     test__mbsncpy_s();
+    test__mbsncat_s();
     test_mbstowcs();
 }

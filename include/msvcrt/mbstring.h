@@ -89,6 +89,8 @@ _ACRTIMP int            __cdecl _mbsnbicmp(const unsigned char*,const unsigned c
 _ACRTIMP int            __cdecl _mbsnbicoll(const unsigned char*,const unsigned char*,size_t);
 _ACRTIMP unsigned char* __cdecl _mbsnbset(unsigned char*,unsigned int,size_t);
 _ACRTIMP unsigned char* __cdecl _mbsncat(unsigned char*,const unsigned char*, size_t);
+_ACRTIMP errno_t        __cdecl _mbsncat_s(unsigned char*,size_t,const unsigned char*,size_t);
+_ACRTIMP errno_t        __cdecl _mbsncat_s_l(unsigned char*,size_t,const unsigned char*,size_t,_locale_t);
 _ACRTIMP size_t         __cdecl _mbsnccnt(const unsigned char*,size_t);
 _ACRTIMP int            __cdecl _mbsncmp(const unsigned char*,const unsigned char*,size_t);
 _ACRTIMP int            __cdecl _mbsncoll(const unsigned char*,const unsigned char*,size_t);

@@ -664,8 +664,8 @@
 @ stub _mbsnbset_s_l
 @ cdecl _mbsncat(str str long)
 @ cdecl _mbsncat_l(str str long ptr)
-@ stub _mbsncat_s
-@ stub _mbsncat_s_l
+@ cdecl _mbsncat_s(ptr long str long)
+@ cdecl _mbsncat_s_l(ptr long str long ptr)
 @ cdecl _mbsnccnt(str long)
 @ cdecl _mbsnccnt_l(str long ptr)
 @ cdecl _mbsncmp(str str long)
@@ -1233,8 +1233,8 @@
 @ stub _o__mbsnbset_s_l
 @ cdecl _o__mbsncat(str str long) _mbsncat
 @ cdecl _o__mbsncat_l(str str long ptr) _mbsncat_l
-@ stub _o__mbsncat_s
-@ stub _o__mbsncat_s_l
+@ cdecl _o__mbsncat_s(ptr long str long) _mbsncat_s
+@ cdecl _o__mbsncat_s_l(ptr long str long ptr) _mbsncat_s_l
 @ cdecl _o__mbsnccnt(str long) _mbsnccnt
 @ cdecl _o__mbsnccnt_l(str long ptr) _mbsnccnt_l
 @ cdecl _o__mbsncmp(str str long) _mbsncmp

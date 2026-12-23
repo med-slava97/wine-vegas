@@ -2668,6 +2668,66 @@ unsigned char* CDECL _mbsncat(unsigned char* dst, const unsigned char* src, size
     return _mbsncat_l(dst, src, len, NULL);
 }
 
+errno_t CDECL _mbsncat_s_l(unsigned char *dst, size_t size, const unsigned char *src,
+                          size_t count, _locale_t locale)
+{
+    unsigned char *end = dst;
+    BOOL truncate = count == _TRUNCATE;
+    int ret = 0;
+
+    if (!dst && !size && !count) return 0;
+    if (!MSVCRT_CHECK_PMT(dst && size)) return EINVAL;
+
+    while (size && *end)
+        end++, size--;
+    if (!MSVCRT_CHECK_PMT(size && (src || !count)))
+    {
+        *dst = 0;
+        return EINVAL;
+    }
+
+    if (end != dst && _ismbslead_l(dst, end - 1, locale))
+    {
+        end--;
+        size++;
+        ret = EILSEQ;
+    }
+
+    while (count && *src)
+    {
+        size_t len = _ismbblead_l(*src, locale) ? 2 : 1;
+
+        if (len == 2 && !src[1])
+        {
+            ret = EILSEQ;
+            break;
+        }
+        if (size <= len)
+        {
+            if (truncate)
+            {
+                *end = 0;
+                return STRUNCATE;
+            }
+            *dst = 0;
+            MSVCRT_INVALID_PMT("destination buffer too small", ERANGE);
+            return ERANGE;
+        }
+        *end++ = *src++;
+        if (len == 2) *end++ = *src++;
+        size -= len;
+        count--;
+    }
+    *end = 0;
+    if (ret) *_errno() = ret;
+    return ret;
+}
+
+errno_t CDECL _mbsncat_s(unsigned char *dst, size_t size, const unsigned char *src, size_t count)
+{
+    return _mbsncat_s_l(dst, size, src, count, NULL);
+}
+
 /*********************************************************************
  *              _mbslwr_l(MSVCRT.@)
  */
