@@ -179,8 +179,16 @@ struct pe_mapping_info
 };
 
 static const SIZE_T page_size = 0x1000;
-static const SIZE_T signal_stack_mask = 0xffff;
-static const SIZE_T signal_stack_size = 0x10000 - offsetof( struct thread_data, signal_stack );
+/* Leave enough space for host libraries (e.g. LLVM) to reuse the alternate
+ * stack without replacing it. Signal handlers use its alignment to locate
+ * the thread data. */
+#ifdef __linux__
+#define SIGNAL_STACK_ALIGNMENT 0x20000
+#else
+#define SIGNAL_STACK_ALIGNMENT 0x10000
+#endif
+static const SIZE_T signal_stack_mask = SIGNAL_STACK_ALIGNMENT - 1;
+static const SIZE_T signal_stack_size = SIGNAL_STACK_ALIGNMENT - offsetof( struct thread_data, signal_stack );
 static const SIZE_T kernel_stack_size = 0x100000;
 static const SIZE_T min_kernel_stack  = 0x2000;
 static const LONG teb_offset = 0x2000;
