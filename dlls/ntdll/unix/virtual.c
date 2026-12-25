@@ -3867,7 +3867,7 @@ static struct thread_data *init_thread_data( void *ptr )
     data->wait_fd[1] = -1;
     data->alert_fd   = -1;
 #ifdef VALGRIND_STACK_REGISTER
-    VALGRIND_STACK_REGISTER( (char *)data + signal_stack_mask + 1, (char *)data + kernel_stack_size );
+    VALGRIND_STACK_REGISTER( get_kernel_stack( data ), (char *)get_kernel_stack( data ) + kernel_stack_size );
 #endif
     return data;
 }
@@ -3995,7 +3995,7 @@ struct thread_data *virtual_alloc_first_thread_data(void)
         exit(1);
     }
 
-    ptr = map_anon_area( size, PROT_READ | PROT_WRITE, granularity_mask );
+    ptr = map_anon_area( size, PROT_READ | PROT_WRITE, signal_stack_mask );
     assert( ptr != MAP_FAILED );
     status = create_view( &view, ptr, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
     assert( !status );
@@ -4110,7 +4110,8 @@ struct thread_data *virtual_alloc_thread_data(void)
     SIZE_T size = signal_stack_mask + 1 + kernel_stack_size;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, limit_4g, 0, 0 );
+    status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
+                       limit_4g, 0, signal_stack_mask );
     if (!status)
     {
         data = init_thread_data( view->base );
