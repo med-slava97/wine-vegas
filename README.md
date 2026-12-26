@@ -1,3 +1,10 @@
+## ABOUT THIS FORK
+This fork is aimed at improving compatibility with Vegas video editors family. I tested it on Vegas 14, 16 versions. Making Vegas 19 work is planned.
+
+## THIS FORK'S FIXES
+
+- MP3, OGG, MOV importing fix
+  
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
