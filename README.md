@@ -1,10 +1,13 @@
 ## ABOUT THIS FORK
 This fork is aimed at improving compatibility with Vegas video editors family. I tested it on Vegas 14, 16 versions. Making Vegas 19 work is planned.
+Useful tips about Vegas installation and tweaking are available [here](https://github.com/med-slava97/wine-vegas/wiki)
 
 ## THIS FORK'S FIXES
 
 - MP3, OGG, MOV importing fix
-  
+- Vegas processes no longer hang when closing the program
+- Fixed an issue where text elements in videos were displayed at the wrong resolution
+ 
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
@@ -155,9 +158,7 @@ a bug.
 
 - **WWW**: A great deal of information about Wine is available from WineHQ at
 	https://www.winehq.org/ : various Wine Guides, application database,
-	bug tracking. This is probably the best starting point.
-
-- **FAQ**: The Wine FAQ is located at https://gitlab.winehq.org/wine/wine/-/wikis/FAQ
+	bug tracking. This is probably the best starting point. - **FAQ**: The Wine FAQ is located at https://gitlab.winehq.org/wine/wine/-/wikis/FAQ
 
 - **Wiki**: The Wine Wiki is located at https://gitlab.winehq.org/wine/wine/-/wikis/
 
